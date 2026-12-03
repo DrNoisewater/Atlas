@@ -1,0 +1,56 @@
+name: Checks
+
+# Runs on every pull request. When the checks pass, a ready (non-draft) PR from this
+# repository merges itself and the release workflow builds and publishes the new version.
+# Keep a PR as a draft to try its Atlas.exe (attached to the run) before it merges.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test engine
+        run: |
+          python tests/make_fake_drives.py "$env:RUNNER_TEMP\fake"
+          python tests/test_engine.py "$env:RUNNER_TEMP\fake"
+          python tests/test_cleanup.py "$env:RUNNER_TEMP\fakec"
+      - name: Build Atlas.exe
+        run: |
+          pip install pyinstaller
+          pyinstaller --noconfirm --onefile --noconsole --name Atlas --add-data "atlas/ui;atlas/ui" run_atlas.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Atlas-pr-${{ github.event.pull_request.number }}
+          path: dist/Atlas.exe
+
+  merge:
+    needs: test
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Merge
+        run: gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch
+      - name: Start release
+        # A merge made with the workflow token doesn't fire push events, so start the release directly.
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main

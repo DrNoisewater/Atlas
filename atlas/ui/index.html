@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script>window.ATLAS_TOKEN = "__ATLAS_TOKEN__";</script>
+</head>
+<body>
+<header class="faceplate">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><rect x="3" y="6" width="26" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="18" width="26" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="24" cy="10" r="1.6" fill="#2fbf62"/><circle cx="24" cy="22" r="1.6" fill="#ff4a3d"/></svg>
+    <span>Atlas</span>
+    <button class="ver" id="ver" title="Check for updates"></button>
+  </div>
+  <nav class="tabs" aria-label="Sections">
+    <a href="#overview" data-view="overview">Overview</a>
+    <a href="#search" data-view="search">Search</a>
+    <a href="#coverage" data-view="coverage">Backups <b class="count" id="nav-risk"></b></a>
+    <a href="#cleanup" data-view="cleanup">Clean up</a>
+    <a href="#plan" data-view="plan">Storage plan</a>
+    <a href="#settings" data-view="settings">Drives &amp; rules</a>
+  </nav>
+  <div class="scanbox" id="scan-foot"></div>
+</header>
+
+<div class="update" id="update" hidden>
+  <span class="led safe" aria-hidden="true"></span>
+  <div class="update-text"><strong id="update-title"></strong> <span id="update-msg"></span></div>
+  <a id="update-notes" target="_blank" rel="noopener">What's new</a>
+  <button class="small primary" id="update-go">Update and restart</button>
+  <button class="small ghost" id="update-later">Later</button>
+</div>
+
+<div class="deck">
+  <form class="search" id="search-form" role="search" autocomplete="off">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M15.5 15.5L21 21" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    <input id="q" type="text" spellcheck="false" aria-label="Search every drive"
+           placeholder="Search every drive, or just say it: stagehand logo from last year">
+    <kbd>Ctrl K</kbd>
+  </form>
+  <div class="job" id="job" hidden>
+    <span class="led busy" aria-hidden="true"></span>
+    <div class="job-text"><strong id="job-title"></strong> <span id="job-msg"></span></div>
+    <div class="job-bar"><i id="job-fill"></i></div>
+    <button class="small" id="job-cancel">Stop</button>
+  </div>
+</div>
+
+<main>
+  <section class="view" id="view-overview"></section>
+  <section class="view" id="view-search"></section>
+  <section class="view" id="view-coverage"></section>
+  <section class="view" id="view-cleanup"></section>
+  <section class="view" id="view-plan"></section>
+  <section class="view" id="view-settings"></section>
+</main>
+
+<dialog id="modal"><div id="modal-body"></div></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>
