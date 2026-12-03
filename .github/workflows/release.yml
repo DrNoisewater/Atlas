@@ -1,0 +1,67 @@
+name: Release
+
+# Every change that lands on main becomes a new release: the patch number goes up by one
+# (v0.1.0 -> v0.1.1). To jump to a bigger version, raise __version__ in atlas/__init__.py;
+# the higher of the two wins. Installed copies of Atlas.exe pick the release up and offer to update.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pick version
+        id: v
+        run: |
+          if [ -n "$(git tag --points-at HEAD 'v*')" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, subprocess
+          parse = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+          src = parse(re.search(r'__version__ = "([^"]+)"', open("atlas/__init__.py").read()).group(1))
+          tags = [parse(t) for t in subprocess.check_output(["git", "tag", "-l", "v*"], text=True).split() if len(parse(t)) == 3]
+          last = max(tags, default=None)
+          nxt = src if last is None or src > last else (last[0], last[1], last[2] + 1)
+          print("version=" + ".".join(map(str, nxt)))
+          PY
+      - name: Test engine
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          python tests/make_fake_drives.py "$RUNNER_TEMP/fake"
+          python tests/test_engine.py "$RUNNER_TEMP/fake"
+          python tests/test_cleanup.py "$RUNNER_TEMP/fakec"
+      - name: Build Atlas.exe
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          sed -i "s/^__version__ = .*/__version__ = \"${{ steps.v.outputs.version }}\"/" atlas/__init__.py
+          pip install pyinstaller
+          pyinstaller --noconfirm --onefile --noconsole --name Atlas --add-data "atlas/ui;atlas/ui" run_atlas.py
+      - name: Publish release
+        if: steps.v.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: Atlas ${{ steps.v.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: true
+          files: dist/Atlas.exe
