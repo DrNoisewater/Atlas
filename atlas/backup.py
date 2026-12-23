@@ -22,7 +22,7 @@ import time
 import uuid
 
 from . import copier
-from .config import Config, Location, VERSIONS_DIR, lp, norm
+from .config import Config, Location, VERSIONS_DIR, count, lp, norm
 from .coverage import _group_key
 from .db import DB
 from .scanner import full_hash
@@ -317,6 +317,7 @@ def run(db: DB, cfg: Config, progress=lambda *a: None, cancel=lambda: False, gro
     _label_table(db, cfg)
     progress("compare", 0, 0, "Working out what isn't backed up yet…")
     present, missing = survey(db, cfg, loc)
+    known = {(m["loc"], m["rel"]) for m in missing}
     if groups is not None:
         wanted = set(groups)
         missing = [m for m in missing if f'{m["loc"]}|{m["folder"]}' in wanted]
@@ -332,14 +333,22 @@ def run(db: DB, cfg: Config, progress=lambda *a: None, cancel=lambda: False, gro
     res = copier.execute(db, cfg, missing, progress, cancel)
     if res["copied"]:
         progress("compare", 0, 0, "Updating the backup catalog…")
-        present, _ = survey(db, cfg, loc)
+        present, left = survey(db, cfg, loc)
+        # Replacing a changed file can take away the copy an unchanged twin relied on; give that one its own now.
+        twins = dedupe([m for m in left if (m["loc"], m["rel"]) not in known]) if res["versioned"] else []
+        if twins and not res["stopped"] and not cancel():
+            more = copier.execute(db, cfg, twins, progress, cancel)
+            for k in ("copied", "failed", "bytes", "versioned", "left"):
+                res[k] += more[k]
+            res["errors"], res["stopped"] = (res["errors"] + more["errors"])[:50], more["stopped"]
+            present, _ = survey(db, cfg, loc)
     changed = _update_catalog(db, cfg, present)
     if changed or not os.path.exists(lp(os.path.join(vault_path(cfg, loc), CATALOG))):
         write_catalog(db, cfg)
     if res["stopped"]:
-        return finish("failed", f'{res["stopped"]}. {res["copied"]:,} files were copied, the rest continue next time', **res)
+        return finish("failed", f'{res["stopped"]}. {count(res["copied"], "file")} copied, the rest continue next time', **res)
     if cancel():
-        return finish("stopped", f'Stopped after {res["copied"]:,} files. The rest continue next time', **res)
+        return finish("stopped", f'Stopped after {count(res["copied"], "file")}. The rest continue next time', **res)
     check = verify(db, cfg, progress, cancel, budget=VERIFY_SLICE, log=False)
     note = ""
     bad = len(check["damaged"]) + len(check["missing"])
@@ -348,12 +357,12 @@ def run(db: DB, cfg: Config, progress=lambda *a: None, cancel=lambda: False, gro
         _, again = survey(db, cfg, loc)
         fixed = copier.execute(db, cfg, [m for m in again if norm(os.path.relpath(m["dst"], loc.path)) in fresh], progress, cancel)
         res["health"] = {**check, "replaced": fixed["copied"]}
-        note = f'. Found {bad:,} damaged or missing copies and replaced {fixed["copied"]:,}'
+        note = f'. Found {count(bad, "damaged or missing copy")} and replaced {fixed["copied"]:,}'
         if fixed["copied"] < bad:
             note += ". Run a full check to see the rest"
     if res["failed"]:
-        return finish("partial", f'Backed up {res["copied"]:,} files. {res["failed"]:,} couldn\'t be read or copied{note}', **res)
-    return finish("ok", (f'Backed up {res["copied"]:,} files' if res["copied"] else "Everything was already backed up") + note, **res)
+        return finish("partial", f'Backed up {count(res["copied"], "file")}. {res["failed"]:,} couldn\'t be read or copied{note}', **res)
+    return finish("ok", (f'Backed up {count(res["copied"], "file")}' if res["copied"] else "Everything was already backed up") + note, **res)
 
 
 def _label_table(db: DB, cfg: Config) -> None:
@@ -494,8 +503,8 @@ def verify(db: DB, cfg: Config, progress=lambda *a: None, cancel=lambda: False, 
     if log:
         bad = len(damaged) + len(missing)
         db.log_run("verify", "failed" if bad else "ok",
-                   f"{bad:,} backup copies are damaged or missing. Run a backup to replace them" if bad
-                   else f"{checked:,} backup copies read back fine", out)
+                   f"Found {count(bad, 'damaged or missing copy')}. Run a backup to replace what's still on your drives" if bad
+                   else f"{count(checked, 'backup copy')} read back fine", out)
         db.bump()
     return out
 
@@ -586,7 +595,7 @@ def restore(db: DB, cfg: Config, picks: list, dest: str, deleted: bool = True, t
                 os.remove(lp(part))
         done += r["size"] or 0
         progress("restore", done, total, f'{n:,}/{len(todo):,} — {os.path.basename(r["rel"])}')
-    msg = f"Restored {ok:,} files to {dest}" + (f", {same:,} were already there" if same else "") + \
+    msg = f"Restored {count(ok, 'file')} to {dest}" + (f", {same:,} were already there" if same else "") + \
           (f", {len(problems):,} failed" if problems else "")
     db.log_run("restore", "partial" if problems else "ok", msg, {"problems": problems[:50]})
     return {"restored": ok, "same": same, "problems": problems[:50], "message": msg, "dest": dest}
@@ -604,17 +613,26 @@ def versions(db: DB, cfg: Config, text: str = "", limit: int = 300) -> list:
     return out
 
 
-def restore_version(db: DB, vid: int, dest: str) -> dict:
+def _version_path(cfg: Config, r) -> str:
+    """Where an older version is now: the backup drive may have a new letter since it was set aside."""
+    marker, loc = os.sep + VERSIONS_DIR + os.sep, cfg.location(r["loc"])
+    if not loc or marker not in r["path"]:
+        return r["path"]
+    return os.path.join(vault_path(cfg, loc), VERSIONS_DIR, r["path"].split(marker, 1)[1])
+
+
+def restore_version(db: DB, cfg: Config, vid: int, dest: str) -> dict:
     """Copy one older version out. It never replaces the current file."""
     r = db.one("SELECT * FROM versions WHERE id=? AND state='kept'", (vid,))
-    if not r or not os.path.isfile(lp(r["path"])):
+    path = _version_path(cfg, r) if r else ""
+    if not r or not os.path.isfile(lp(path)):
         raise BackupError("That version isn't there any more")
     if not dest or not os.path.isabs(dest):
         raise BackupError("Type a full folder path to restore to")
     base, ext = os.path.splitext(os.path.basename(r["rel"]))
     dst = copier._free_name(os.path.join(dest, f"{base} (version until {time.strftime('%Y-%m-%d', time.localtime(r['ts']))}){ext}"))
     os.makedirs(lp(dest), exist_ok=True)
-    digest = copier._copy_hashing(r["path"], dst)
+    digest = copier._copy_hashing(path, dst)
     if full_hash(dst) != digest:
         os.remove(lp(dst))
         raise BackupError("The copy didn't verify, try again")
@@ -623,17 +641,22 @@ def restore_version(db: DB, vid: int, dest: str) -> dict:
 
 def clear_versions(db: DB, cfg: Config, older_days: int) -> dict:
     """Permanently delete older versions past a certain age. Only ever run by an explicit click."""
-    freed, count, problems = 0, 0, []
-    marker = os.sep + VERSIONS_DIR + os.sep
+    freed, cleared, problems = 0, 0, []
+    home, marker = cfg.home(), os.sep + VERSIONS_DIR + os.sep
+    if not home or not os.path.isdir(lp(vault_path(cfg, home))):
+        raise BackupError("The backup drive isn't connected")
     for r in db.q("SELECT * FROM versions WHERE state='kept' AND loc=? AND ts<?",
                   (cfg.backup.home, time.time() - older_days * DAY)):
+        path = _version_path(cfg, r)
         try:
-            if marker not in r["path"]:
+            if marker not in path:
                 raise OSError("outside the versions folder")
-            if os.path.exists(lp(r["path"])):
-                os.remove(lp(r["path"]))
-            root = r["path"][: r["path"].index(marker) + len(marker) - 1]
-            d = os.path.dirname(r["path"])
+            if db.one("SELECT 1 FROM catalog WHERE home_rel=?", (os.path.relpath(path, home.path),)):
+                continue            # the only backup of some other file: keep it
+            if os.path.exists(lp(path)):
+                os.remove(lp(path))
+            root = path[: path.index(marker) + len(marker) - 1]
+            d = os.path.dirname(path)
             while len(d) > len(root):
                 try:
                     os.rmdir(lp(d))
@@ -642,11 +665,11 @@ def clear_versions(db: DB, cfg: Config, older_days: int) -> dict:
                 d = os.path.dirname(d)
             db.conn.execute("UPDATE versions SET state='cleared' WHERE id=?", (r["id"],))
             freed += r["size"] or 0
-            count += 1
+            cleared += 1
         except OSError as e:
-            problems.append({"path": r["path"], "error": str(e)})
+            problems.append({"path": path, "error": str(e)})
     db.conn.commit()
-    return {"freed": freed, "count": count, "problems": problems[:50]}
+    return {"freed": freed, "count": cleared, "problems": problems[:50]}
 
 
 def history(db: DB, limit: int = 12) -> list:

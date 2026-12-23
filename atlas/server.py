@@ -449,7 +449,7 @@ def make_handler(app: App):
                     return self._send(200, {"ok": app.job.start("restore", lambda p, c: backup.restore(
                         app.db, app.cfg, body.get("picks", []), body.get("dest", "").strip(), bool(body.get("deleted")), body.get("q", ""), p, c))})
                 if route == "backup/version":
-                    return self._send(200, backup.restore_version(app.db, int(body["id"]), body.get("dest", "").strip()))
+                    return self._send(200, backup.restore_version(app.db, app.cfg, int(body["id"]), body.get("dest", "").strip()))
                 if route == "backup/clear-versions":
                     out = backup.clear_versions(app.db, app.cfg, max(0, int(body.get("days", 90))))
                     app.db.bump()

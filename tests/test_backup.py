@@ -131,13 +131,39 @@ res = backup.run(db, cfg)
 ok(res["versioned"] == 1 and read(J(V, "C", "programming", "stagehand", "main.py")) == read(main), res)
 v = backup.versions(db, cfg, "main.py")
 ok(len(v) == 1 and read(v[0]["path"]) == old, "old version kept")
-got = backup.restore_version(db, v[0]["id"], J(r, "out"))
+db.conn.execute("UPDATE versions SET path=replace(path,?,?)", (J(r, "S") + os.sep, J(r, "old letter") + os.sep))   # the drive had another letter
+got = backup.restore_version(db, cfg, v[0]["id"], J(r, "out"))
 ok(read(got["path"]) == old, "old version restored")
+
+# three files share one backup copy; editing the one it's stored under must not cost the others their backup, or look like damage
+twin = b"shared resume " * 40
+trio = [("C", J("Users", "me", "Documents", "Resume.docx")), ("D", J("Docs", "Resume.docx")), ("D", J("Docs", "Resume old.docx"))]
+for d, rel in trio:
+    w(J(r, d, rel), twin)
+scanner.full_scan(db, cfg); backup.run(db, cfg)
+stored = [t for t in trio if os.path.exists(J(r, "S", "Atlas Backup", *t))]
+ok(len(stored) == 1, stored)
+lost, kept = [t for t in trio if t != stored[0]]
+os.remove(J(r, *lost))
+w(J(r, *stored[0]), b"edited " * 90)
+scanner.full_scan(db, cfg)
+res = backup.run(db, cfg)
+ok(res["status"] == "ok" and res["copied"] == 2 and res["versioned"] == 1 and "health" not in res, res)
+ok(backup.todo(db, cfg)["pending"]["files"] == 0, "twin left without a copy")
+out = backup.clear_versions(db, cfg, 0)
+ok(out["count"] and not out["problems"] and not os.path.exists(v[0]["path"]), "old versions really deleted")
+for (d, rel), want in ((lost, twin), (kept, twin), (stored[0], b"edited " * 90)):
+    at = db.one("SELECT home_rel FROM catalog WHERE label=? AND rel=?", (d, rel))["home_rel"]
+    ok(read(J(r, "S", at)) == want, (d, rel, at))
+check = backup.verify(db, cfg)
+ok(not check["damaged"] and not check["missing"], check)
+for t in (stored[0], kept):
+    os.remove(J(r, *t))
 
 # deleted by mistake -> still restorable, projects come back complete, nothing is overwritten
 os.remove(J(r, "C", "Users", "me", "Documents", "Taxes.pdf")); os.remove(J(r, "D", "Docs", "Taxes copy.pdf"))
 scanner.full_scan(db, cfg); backup.run(db, cfg)
-ok(backup.status(db, cfg)["gone"]["files"] == 2, "deleted files listed")
+ok(backup.status(db, cfg)["gone"]["files"] == 5, "deleted files listed")
 picks = [{"label": g["label"], "folder": g["folder"]} for g in backup.restorable(db)]
 out = backup.restore(db, cfg, picks, J(r, "back"))
 ok(not out["problems"], out)

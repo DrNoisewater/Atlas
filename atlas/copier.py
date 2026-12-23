@@ -50,6 +50,10 @@ def set_aside(conn, cfg: Config, target, dst: str, stamp: str) -> None:
     os.makedirs(lp(os.path.dirname(keep)), exist_ok=True)
     os.rename(lp(dst), lp(keep))
     conn.execute("INSERT INTO versions(ts,loc,rel,path,size) VALUES(?,?,?,?,?)", (time.time(), target.id, rel, keep, size))
+    if target.id == cfg.backup.home:
+        # other files with that same content may rely on this one copy: point them at where it is now
+        conn.execute("UPDATE catalog SET home_rel=? WHERE home_rel=?",
+                     (os.path.relpath(keep, target.path), os.path.relpath(dst, target.path)))
 
 
 def execute(db: DB, cfg: Config, items: list, progress=lambda *a: None, cancel=lambda: False) -> dict:

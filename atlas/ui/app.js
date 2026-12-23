@@ -18,6 +18,7 @@ function bytes(b) {
   while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
   return (b >= 100 || i === 0 ? b.toFixed(0) : b.toFixed(1)) + " " + u[i];
 }
+const many = (x, thing) => n(x) + " " + (Number(x) === 1 ? thing : thing.endsWith("y") ? thing.slice(0, -1) + "ies" : thing + "s");
 const n = (x) => Number(x || 0).toLocaleString();
 function ago(ts) {
   if (!ts) return "never";
@@ -64,9 +65,9 @@ async function pollJob() {
       if (j.error) toast(j.error === "Cancelled" ? "Stopped" : "Problem: " + j.error);
       else if (j.result && j.result.message) toast(j.result.message);
       else if (j.result && j.result.backup) toast(j.result.backup.message);
-      else if (j.kind === "verify" && j.result) toast(j.result.damaged.length + j.result.missing.length ? `Found ${n(j.result.damaged.length + j.result.missing.length)} damaged or missing copies. Run a backup to replace them` : `${n(j.result.checked)} copies read back fine`);
-      else if (["copy", "combine"].includes(j.kind) && j.result) toast(`Copied ${n(j.result.copied)} files${j.result.failed ? `, ${j.result.failed} failed` : ""}`);
-      else if (j.kind === "clean" && j.result) toast(`Moved ${n(j.result.moved)} items (${bytes(j.result.bytes)}) to Atlas Trash${j.result.refused ? `. Kept ${n(j.result.refused)} that weren't safe to remove` : ""}`);
+      else if (j.kind === "verify" && j.result) toast(j.result.damaged.length + j.result.missing.length ? `Found ${many(j.result.damaged.length + j.result.missing.length, "damaged or missing copy")}. Run a backup to replace what's still on your drives` : `${many(j.result.checked, "backup copy")} read back fine`);
+      else if (["copy", "combine"].includes(j.kind) && j.result) toast(`Copied ${many(j.result.copied, "file")}${j.result.failed ? `, ${j.result.failed} failed` : ""}`);
+      else if (j.kind === "clean" && j.result) toast(`Moved ${many(j.result.moved, "item")} (${bytes(j.result.bytes)}) to Atlas Trash${j.result.refused ? `. Kept ${n(j.result.refused)} that weren't safe to remove` : ""}`);
       else if (j.kind === "purge" && j.result) toast(`Freed ${bytes(j.result.freed)}`);
       else toast("Scan finished");
       await refreshState(); go();
@@ -286,7 +287,7 @@ async function reviewPlan() {
   const p = await api("plan", { groups, target });
   const body = $("#modal-body");
   const where = Object.entries(p.by_target).map(([k, v]) => `<li><strong>${esc(k)}</strong> — ${bytes(v)}</li>`).join("");
-  body.innerHTML = `<h2 style="margin-top:0">Copy ${n(p.count)} files (${bytes(p.bytes)})</h2>
+  body.innerHTML = `<h2 style="margin-top:0">Copy ${many(p.count, "file")} (${bytes(p.bytes)})</h2>
     <p class="muted">Each file is copied into <code>${esc(STATE.backup_folder_name)}\\&lt;drive name&gt;\\…</code> keeping its original folders, then read back and checked against the original. Existing files are never overwritten.</p>
     <ul>${where}</ul>
     ${p.problems.length ? `<p class="health-bad">${p.problems.map(esc).join("<br>")}</p>` : ""}
@@ -298,7 +299,7 @@ async function reviewPlan() {
   $("#m-go").onclick = async () => {
     const r = await api("copy", { groups, target });
     $("#modal").close();
-    if (r.problems) toast(r.problems[0]); else jobStarted(r, `Copying ${n(r.count)} files…`);
+    if (r.problems) toast(r.problems[0]); else jobStarted(r, `Copying ${many(r.count, "file")}…`);
   };
 }
 
@@ -433,7 +434,7 @@ async function cleanTrash(body, sum) {
       : `<div class="empty"><h2>Trash is empty</h2></div>`}`;
   $$("[data-restore]", body).forEach((b) => (b.onclick = async () => {
     const r = await api("cleanup/restore", { batch: b.dataset.restore });
-    toast(`Put back ${n(r.restored)} items${r.problems.length ? `, ${r.problems.length} couldn't be` : ""}. Rescan to update search.`); renderCleanup();
+    toast(`Put back ${many(r.restored, "item")}${r.problems.length ? `, ${r.problems.length} couldn't be` : ""}. Rescan to update search.`); renderCleanup();
   }));
   $$("[data-purge]", body).forEach((b) => (b.onclick = () => confirmBox("Delete these permanently?", "They can't be put back after this.", "Delete permanently",
     async () => { jobStarted(await api("cleanup/purge", { batch: b.dataset.purge })); })));
@@ -458,7 +459,7 @@ function reviewRemoval() {
   confirmBox(`Move ${n(ids.length)} item${ids.length === 1 ? "" : "s"} (${bytes(size)}) to Atlas Trash?`,
     "They move into a hidden .atlas-trash folder on the same drive. Nothing is deleted until you empty the trash, and you can put them back from Trash. Anything that turns out not to be safe, like a duplicate whose other copy changed, is skipped.",
     "Move to Atlas Trash",
-    async () => { const r = await api("cleanup/remove", { ids, allow_only_copy: !!only, duplicates: cleanSection === "dupes" }); jobStarted(r, `Removing ${n(r.count)} items…`); }, extra, false);
+    async () => { const r = await api("cleanup/remove", { ids, allow_only_copy: !!only, duplicates: cleanSection === "dupes" }); jobStarted(r, `Removing ${many(r.count, "item")}…`); }, extra, false);
 }
 
 // ------------------------------------------------------------------ storage plan

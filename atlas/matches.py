@@ -161,11 +161,15 @@ def sets(db: DB, cfg: Config, limit: int = 150) -> list:
                                  -r["newest"], -r["files"]))
         for i, r in enumerate(rows):
             r["main"], r["latest"] = i == 0, r["newest"] >= latest - 2
+        behind = not rows[0]["latest"]
+        if all(r["latest"] for r in rows):
+            for r in rows:
+                r["latest"] = False        # all the same age: nothing to point out
         name = os.path.basename(rows[0]["folder"]) or rows[0]["location"]
         out.append({"name": name, "project": any(r["project"] for r in rows), "members": rows,
                     "drives": len({locs[r["loc"]].device_key() for r in rows}),
                     "extra_bytes": sum(r["bytes"] for r in rows[1:]),
-                    "newer_elsewhere": not rows[0]["latest"]})
+                    "newer_elsewhere": behind})
     out.sort(key=lambda s: (not s["project"], -s["extra_bytes"]))
     return out[:limit]
 

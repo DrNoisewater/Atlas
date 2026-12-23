@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from . import cleanup, copier, naming
-from .config import Config, TRASH_DIR, lp, norm
+from .config import Config, TRASH_DIR, count as many, lp, norm
 from .db import DB
 from .scanner import full_hash
 
@@ -306,7 +306,7 @@ def apply(db: DB, cfg: Config, src_loc: str, dst_loc: str, picks: list, progress
                 c.execute("UPDATE moves SET state='failed' WHERE id=?", (mid,))
         c.commit()
         progress("organize", n, len(picks), f"{n:,}/{len(picks):,} — {os.path.basename(rel)}")
-    msg = f"Moved {moved:,} items" + (f", {len(problems):,} left where they were" if problems else "")
+    msg = f"Moved {many(moved, 'item')}" + (f", {len(problems):,} left where they were" if problems else "")
     db.log_run("organize", "partial" if problems else "ok", msg, {"batch": batch, "problems": problems[:50]})
     db.bump()
     return {"moved": moved, "bytes": size, "problems": problems[:50], "batch": batch, "message": msg}
@@ -358,7 +358,7 @@ def undo(db: DB, cfg: Config, batch: str, progress=lambda *a: None, cancel=lambd
             problems.append({"path": r["dst_rel"], "error": e.strerror or str(e)})
         db.conn.commit()
         progress("organize", n, len(rows), f"{n:,}/{len(rows):,}")
-    msg = f"Put back {back:,} items" + (f", {len(problems):,} couldn't be" if problems else "")
+    msg = f"Put back {many(back, 'item')}" + (f", {len(problems):,} couldn't be" if problems else "")
     db.log_run("organize", "partial" if problems else "ok", msg, {"problems": problems[:50]})
     db.bump()
     return {"restored": back, "problems": problems[:50], "message": msg}

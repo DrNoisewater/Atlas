@@ -137,7 +137,7 @@ async function bkVersions(body, b) {
   };
   $("#vs-f").onsubmit = (e) => { e.preventDefault(); load(); };
   $("#vs-clear").onclick = () => confirmBox(`Delete versions older than ${$("#vs-d").value} days?`, "This frees space on the backup drive. The current backup of every file stays. Deleted versions can't be brought back.", "Delete old versions",
-    async () => { const r = await api("backup/clear-versions", { days: Number($("#vs-d").value) }); toast(`Deleted ${n(r.count)} versions, freed ${bytes(r.freed)}`); renderBackups(); });
+    async () => { const r = await api("backup/clear-versions", { days: Number($("#vs-d").value) }); toast(`Deleted ${many(r.count, "version")}, freed ${bytes(r.freed)}`); renderBackups(); });
   await load();
 }
 
@@ -170,7 +170,7 @@ async function renderMatches() {
     $("[data-join]", d).onclick = async () => {
       const p = await api("matches/plan", { main: main(), others: others() });
       if (!p.count) return toast("The main copy already has everything the others have");
-      confirmBox(`Copy ${n(p.count)} files (${bytes(p.bytes)}) to the main copy's drive?`, s.project
+      confirmBox(`Copy ${many(p.count, "file")} (${bytes(p.bytes)}) to the main copy's drive?`, s.project
         ? "Your working project isn't changed. Files that differ go into a folder next to it called “… - other versions”, so you can pick what you want from them."
         : "Missing files are added to the main folder. A different file with the same name gets a (2) after it. Nothing is overwritten or removed.", "Copy them",
         async () => jobStarted(await api("matches/combine", { main: main(), others: others() }), "Copying…"),
@@ -187,7 +187,7 @@ async function compareBox(main, other) {
   const c = await api("matches/compare", { main, other });
   const list = (title, rows, total, line) => total ? `<details ${total < 30 ? "open" : ""}><summary><strong>${n(total)}</strong> ${title}</summary><div class="filelist">${rows.map(line).join("")}</div></details>` : "";
   $("#modal-body").innerHTML = `<h2 style="margin-top:0">${esc(other.folder)} compared with ${esc(main.folder)}</h2>
-    <p>${n(c.same)} files (${bytes(c.same_bytes)}) are identical${c.moved ? `, ${n(c.moved)} of them under another name or folder` : ""}.</p>
+    <p>${many(c.same, "file")} (${bytes(c.same_bytes)}) identical${c.moved ? `, ${n(c.moved)} of them under another name or folder` : ""}.</p>
     ${list("only in this copy", c.only_other, c.only_other_n, (f) => fileLine(f.rel, f.size, "edited " + date(f.mtime)))}
     ${list(`with the same name but different contents${c.differ_newer ? ` (${n(c.differ_newer)} newer here)` : ""}`, c.differ, c.differ_n, (f) => fileLine(f.rel, f.size, `here ${date(f.mtime)}, main ${date(f.main_mtime)} · ${f.newer === "other" ? "this copy is newer" : "main is newer"}`))}
     ${list("only in the main copy", c.only_main, c.only_main_n, (f) => fileLine(f.rel, f.size))}
@@ -232,17 +232,17 @@ async function orgTidy(body) {
 function showPlan(p) {
   const box = $("#org-plan"), g = p.groups;
   if (!g.length) { box.innerHTML = `<div class="empty"><h2>Already tidy</h2><p>Nothing here needs moving.${p.left ? ` ${n(p.left)} files of other kinds were left alone.` : ""}</p></div>`; return; }
-  box.innerHTML = `<p class="muted">${n(p.files)} files have a better place.${p.left ? ` ${n(p.left)} of other kinds stay where they are.` : ""} Code projects and creative work start unticked: moving them can break shortcuts, virtual environments and links to other files.${p.same_drive ? "" : " Files going to another drive are copied and checked first, and the originals wait in Atlas Trash."}</p>
+  box.innerHTML = `<p class="muted">${many(p.files, "file")} with a better place.${p.left ? ` ${n(p.left)} of other kinds stay where they are.` : ""} Code projects and creative work start unticked: moving them can break shortcuts, virtual environments and links to other files.${p.same_drive ? "" : " Files going to another drive are copied and checked first, and the originals wait in Atlas Trash."}</p>
     <table><thead><tr><th style="width:36px"><input type="checkbox" id="o-all" aria-label="Select all"></th><th>From</th><th>To</th><th class="r">Files</th><th class="r">Size</th><th></th></tr></thead><tbody>
     ${g.map((x, i) => `<tr class="group"><td><input type="checkbox" class="og" value="${i}" ${x.on ? "checked" : ""} aria-label="Select"></td><td class="path" style="color:var(--ink)">${esc(x.from)}</td><td><strong>${esc(x.to)}</strong>${x.project ? ` <span class="chip">Whole project</span>` : ""}${x.renamed ? ` <span class="chip">${n(x.renamed)} renamed</span>` : ""}</td>
       <td class="r num">${n(x.files)}</td><td class="r num">${bytes(x.bytes)}</td><td class="r"><button class="expander" data-ox="${i}" aria-label="Show files">▾</button></td></tr>`).join("")}</tbody></table>
     <div class="actionbar"><span class="grow" id="o-n"></span><button class="primary" id="o-go">Move them</button></div>`;
   const picks = () => $$(".og:checked", box).map((c) => g[c.value]);
-  const upd = () => { const k = picks(); $("#o-n").textContent = k.length ? `${n(k.reduce((a, x) => a + x.files, 0))} files · ${bytes(k.reduce((a, x) => a + x.bytes, 0))}` : "Nothing ticked"; $("#o-go").disabled = !k.length; };
+  const upd = () => { const k = picks(); $("#o-n").textContent = k.length ? `${many(k.reduce((a, x) => a + x.files, 0), "file")} · ${bytes(k.reduce((a, x) => a + x.bytes, 0))}` : "Nothing ticked"; $("#o-go").disabled = !k.length; };
   $$(".og", box).forEach((c) => (c.onchange = upd)); upd();
   $("#o-all").onchange = (e) => { $$(".og", box).forEach((c) => (c.checked = e.target.checked)); upd(); };
   expanders(box, "ox", 6, (i) => g[i].items.slice(0, 300).map((f) => fileLine(f.src, f.size, "→ " + f.dst)).join(""));
-  $("#o-go").onclick = () => { const k = picks(); confirmBox(`Move ${n(k.reduce((a, x) => a + x.files, 0))} files?`, "Close programs that have these files open first. You can put everything back from the Undo tab.", "Move them",
+  $("#o-go").onclick = () => { const k = picks(); confirmBox(`Move ${many(k.reduce((a, x) => a + x.files, 0), "file")}?`, "Close programs that have these files open first. You can put everything back from the Undo tab.", "Move them",
     async () => { if (jobStarted(await api("organize/apply", { src: p.src, dst: p.dst, items: k.flatMap((x) => x.items) }), "Moving…")) orgTab = "undo"; }, "", false); };
 }
 

@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from .config import Config
+from .config import Config, count
 from .coverage import _prepare, CATEGORY_LABELS
 from .db import DB
 from .health import usage
@@ -104,7 +104,7 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
     # ---- coverage
     risk = c.execute(f"SELECT COUNT(*), COALESCE(SUM(size),0) FROM content WHERE p=1 AND devs<{need}").fetchone()
     if risk[0]:
-        add("high", f"{risk[0]:,} important files exist on only one drive",
+        add("high", f"{count(risk[0], 'important file')} on only one drive",
             f"{_gb(risk[1])} of code, photos and work has no second copy. Review and approve a copy plan.",
             "coverage", "risk")
 
@@ -113,7 +113,7 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
         r = c.execute(f"""SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM files f JOIN content ct ON ct.ckey=f.ckey
                           WHERE f.loc=? AND f.protected=1 AND ct.devs<{need}""", (l.id,)).fetchone()
         if r[0]:
-            add("medium", f"{l.name} is holding {r[0]:,} originals",
+            add("medium", f"{l.name} is holding {count(r[0], 'original')}",
                 f"{_gb(r[1])} exists only on your backup drive. A backup drive should hold copies, not the only "
                 "version — give these a second home.", "coverage")
 

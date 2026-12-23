@@ -182,6 +182,11 @@ def data_dir() -> Path:
     return Path.home() / ".atlas"
 
 
+def count(n: int, thing: str) -> str:
+    """'1 file', '2,000 files', '3 copies'"""
+    return f"{n:,} {thing}" if n == 1 else f"{n:,} {thing[:-1] + 'ies' if thing.endswith('y') else thing + 's'}"
+
+
 def norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(p))
 
