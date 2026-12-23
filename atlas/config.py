@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -40,8 +41,9 @@ DEFAULT_SKIP_DIRS = ["$Recycle.Bin", "System Volume Information", "Windows", "Wi
                      ".pytest_cache", ".mypy_cache", ".next", ".nuxt", "steamapps", "ProgramData",
                      "Config.Msi", "Recovery", "PerfLogs"]
 # Always skipped, not user-editable.
-ALWAYS_SKIP = {".atlas-trash"}
 TRASH_DIR = ".atlas-trash"
+VERSIONS_DIR = ".atlas-versions"      # older versions of backed-up files, inside the backup folder
+ALWAYS_SKIP = {TRASH_DIR, VERSIONS_DIR}
 
 # Folders that are safe to delete because a tool can rebuild them.
 JUNK_DIRS = {"node_modules": "node_modules", "__pycache__": "Python cache", ".pytest_cache": "Python cache",
@@ -62,6 +64,8 @@ class Location:
     role: str = "primary"
     device: str = ""          # physical disk label; two locations on one disk don't count as two copies
     enabled: bool = True
+    label: str = ""           # this location's folder name inside the backup; fixed once so renaming is harmless
+    volume: str = ""          # Windows volume serial, so a different drive on the same letter is noticed
 
     def device_key(self) -> str:
         return (self.device or default_device(self.path)).strip().lower()
@@ -79,27 +83,53 @@ class Rules:
 
 
 @dataclass
+class BackupSettings:
+    home: str = ""            # id of the location chosen as THE backup
+    vault_id: str = ""        # matches the marker file on that drive, so the wrong drive is never used
+    auto: bool = False        # back up after every scan
+    schedule: str = ""        # daily "HH:MM" Windows scheduled task, "" = off
+    guard_percent: int = 25   # pause when more than this share of backed-up files changed or vanished at once
+
+
+@dataclass
 class Config:
     locations: list = field(default_factory=list)
     rules: Rules = field(default_factory=Rules)
     backup_folder_name: str = "Atlas Backup"
+    backup: BackupSettings = field(default_factory=BackupSettings)
 
     # ---- persistence -------------------------------------------------
     @staticmethod
     def load(path: Path) -> "Config":
-        if not path.exists():
-            return Config()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        rules = Rules(**{k: v for k, v in raw.get("rules", {}).items() if k in Rules.__dataclass_fields__})
-        locs = [Location(**{k: v for k, v in l.items() if k in Location.__dataclass_fields__})
-                for l in raw.get("locations", [])]
-        return Config(locations=locs, rules=rules,
-                      backup_folder_name=raw.get("backup_folder_name", "Atlas Backup"))
+        """Read settings; if the file is damaged, fall back to the copy kept from the previous save."""
+        path = Path(path)
+        bak = path.with_suffix(".bak")
+        for p in (path, bak):
+            if not p.exists():
+                continue
+            try:
+                return Config._parse(json.loads(p.read_text(encoding="utf-8")))
+            except (ValueError, TypeError, AttributeError, OSError):
+                continue
+        if path.exists():     # both unreadable: keep the evidence, start clean
+            os.replace(path, path.with_suffix(".broken"))
+        return Config()
+
+    @staticmethod
+    def _parse(raw: dict) -> "Config":
+        def pick(cls, d):
+            return cls(**{k: v for k, v in (d or {}).items() if k in cls.__dataclass_fields__})
+        return Config(locations=[pick(Location, l) for l in raw.get("locations", [])], rules=pick(Rules, raw.get("rules")),
+                      backup_folder_name=raw.get("backup_folder_name", "Atlas Backup"),
+                      backup=pick(BackupSettings, raw.get("backup")))
 
     def save(self, path: Path) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        if path.exists():
+            os.replace(path, path.with_suffix(".bak"))
         os.replace(tmp, path)
 
     def location(self, loc_id: str) -> Location | None:
@@ -109,6 +139,25 @@ class Config:
         loc = Location(id=uuid.uuid4().hex[:8], name=name, path=path, role=role, device=device)
         self.locations.append(loc)
         return loc
+
+    def home(self) -> Location | None:
+        return self.location(self.backup.home) if self.backup.home else None
+
+    def label_for(self, loc: Location) -> str:
+        """Folder name for this location inside the backup. Picked once, unique, never changes."""
+        if not loc.label:
+            base = "".join(ch if ch.isalnum() or ch in " ._-" else "_" for ch in loc.name).strip(" .") or "Location"
+            taken = {l.label.lower() for l in self.locations if l is not loc and l.label}
+            name, i = base, 2
+            while name.lower() in taken:
+                name, i = f"{base} ({i})", i + 1
+            loc.label = name
+        return loc.label
+
+    def in_vault(self, rel: str) -> bool:
+        """Is this path (relative to its location) inside an Atlas Backup folder, this PC's or another's?"""
+        top = norm(rel).split(os.sep, 1)[0].lower()
+        return top == self.backup_folder_name.lower() or top == "atlas backup" or top.startswith("atlas backup (")
 
 
 def default_device(path: str) -> str:
@@ -133,5 +182,94 @@ def data_dir() -> Path:
     return Path.home() / ".atlas"
 
 
+def count(n: int, thing: str) -> str:
+    """'1 file', '2,000 files', '3 copies'"""
+    return f"{n:,} {thing}" if n == 1 else f"{n:,} {thing[:-1] + 'ies' if thing.endswith('y') else thing + 's'}"
+
+
 def norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(p))
+
+
+def lp(p: str) -> str:
+    """Windows paths over 260 characters only work with the \\\\?\\ prefix."""
+    if sys.platform == "win32" and len(p) > 240 and not p.startswith("\\\\?\\"):
+        p = os.path.abspath(p)
+        return "\\\\?\\UNC\\" + p[2:] if p.startswith("\\\\") else "\\\\?\\" + p
+    return p
+
+
+_seen_alive: dict = {}
+
+
+def _alive(path: str) -> bool:
+    """Is this path reachable? Remembered for a minute: an unplugged share can take many seconds to say no."""
+    t, ok = _seen_alive.get(path, (0, False))
+    if time.time() - t > 60:
+        ok = os.path.isdir(path)
+        _seen_alive[path] = (time.time(), ok)
+    return ok
+
+
+def nested_rel(inner: str, outer: str) -> str | None:
+    """Where `inner` sits inside `outer`: "" when they are the same folder (even under two names, like
+    Z:\\ and \\\\server\\share), a relative path when nested, None when unrelated."""
+    reachable = _alive(inner) and _alive(outer)
+
+    def same(a, b):
+        if norm(a) == norm(b):
+            return True
+        try:
+            return reachable and os.path.samefile(a, b)
+        except OSError:
+            return False
+    cur, tail = os.path.normpath(inner), []
+    while True:
+        if same(cur, outer):
+            return os.path.join(*reversed(tail)) if tail else ""
+        parent = os.path.dirname(cur)
+        if parent == cur or not os.path.basename(cur):
+            return None
+        tail.append(os.path.basename(cur))
+        cur = parent
+
+
+def location_problem(locations: list) -> str | None:
+    """The same folder added twice would look like two copies when there is only one."""
+    for i, a in enumerate(locations):
+        for b in locations[i + 1:]:
+            if nested_rel(a.path, b.path) == "":
+                return f"“{a.name}” and “{b.name}” are the same folder ({a.path}). Keep just one of them."
+    return None
+
+
+def volume_id(path: str) -> str:
+    """Serial number of the local Windows volume holding this path ("" for shares and other systems)."""
+    if sys.platform != "win32" or not re.match(r"^[A-Za-z]:", path):
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k, root, serial = ctypes.windll.kernel32, path[0].upper() + ":\\", wintypes.DWORD()
+        if k.GetDriveTypeW(root) not in (2, 3):
+            return ""
+        if not k.GetVolumeInformationW(root, None, 0, ctypes.byref(serial), None, None, None, 0):
+            return ""
+        return f"{serial.value:08X}"
+    except Exception:  # noqa: BLE001 — identification is a bonus check, never a blocker
+        return ""
+
+
+def follow_volumes(cfg: Config) -> bool:
+    """Remember each drive's serial; if a known drive comes back under another letter, follow it there."""
+    changed = False
+    for l in cfg.locations:
+        vid = volume_id(l.path)
+        if vid and not l.volume:
+            l.volume, changed = vid, True
+        elif l.volume and vid != l.volume and sys.platform == "win32":
+            for c in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+                if volume_id(f"{c}:\\") == l.volume:
+                    l.path, changed = c + l.path[1:], True
+                    break
+    return changed

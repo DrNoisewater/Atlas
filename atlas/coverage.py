@@ -5,7 +5,6 @@ as far as a dead disk is concerned. Folder structure doesn't matter — files ar
 """
 from __future__ import annotations
 
-import os
 import shutil
 
 from .config import Config
@@ -141,16 +140,32 @@ def backup_targets(cfg: Config, source_loc: str) -> list:
 
 
 def build_plan(db: DB, cfg: Config, group_ids: list, target_id: str | None = None) -> dict:
-    """Turn approved at-risk folders into a list of copies. Nothing is copied until execute()."""
-    items, skipped, total = [], [], 0
+    """Turn approved folders into a list of copies. Nothing is copied until execute().
+    Goes to the chosen target, else your backup drive, else the backup drive that already has that folder."""
+    from .backup import dedupe, survey
+    items, skipped = [], []
     by_target: dict = {}
-    seen: set = set()
-    cache: dict = {}
+    todo: dict = {}        # target id -> {group id: [items]}
+    here: dict = {}        # target id -> groups that already have something there
+    risky = {gid.split("|", 1)[0]: None for gid in group_ids}
     _prepare(db, cfg)
+    for loc_id in risky:
+        risky[loc_id] = {(r["id"]) for r in _risk_rows(db, cfg, loc_id)}
+
+    def on(tid):
+        if tid not in todo:
+            groups: dict = {}
+            present, missing = survey(db, cfg, cfg.location(tid))
+            for m in missing:
+                groups.setdefault(f'{m["loc"]}|{m["folder"]}', []).append(m)
+            todo[tid] = groups
+            by_label = {l.label: l.id for l in cfg.locations}
+            here[tid] = {f"{by_label.get(p[0])}|{p[6]}" for p in present}
+        return todo[tid]
+
     for gid in group_ids:
-        loc_id, folder = gid.split("|", 1)
-        src = cfg.location(loc_id)
-        if not src:
+        loc_id = gid.split("|", 1)[0]
+        if not cfg.location(loc_id):
             continue
         targets = [t for t in backup_targets(cfg, loc_id) if t["online"]]
         if target_id:
@@ -158,19 +173,18 @@ def build_plan(db: DB, cfg: Config, group_ids: list, target_id: str | None = Non
         if not targets:
             skipped.append({"group": gid, "reason": "No online backup drive on a different disk"})
             continue
-        tgt = max(targets, key=lambda t: t["free"])
-        tloc = cfg.location(tgt["id"])
-        if loc_id not in cache:
-            cache[loc_id] = _risk_rows(db, cfg, loc_id)
-        for f in (r for r in cache[loc_id] if _group_key(r) == folder):
-            if f["ckey"] in seen:
+        for t in targets:
+            on(t["id"])
+        tgt = max(targets, key=lambda t: (t["id"] == cfg.backup.home, gid in here[t["id"]], t["free"]))["id"]
+        for m in on(tgt).get(gid, []):
+            # Without a chosen backup only files short of a copy are taken; a project always goes complete.
+            if tgt != cfg.backup.home and m["file_id"] not in risky[loc_id] and not m["project"]:
                 continue
-            seen.add(f["ckey"])
-            dst = os.path.join(tloc.path, cfg.backup_folder_name, _safe_name(src.name), f["rel"])
-            items.append({"file_id": f["id"], "src": os.path.join(src.path, f["rel"]), "dst": dst,
-                          "size": f["size"], "target": tloc.id, "group": gid})
-            total += f["size"]
-            by_target[tloc.id] = by_target.get(tloc.id, 0) + f["size"]
+            items.append({**m, "group": gid})
+    items = dedupe(items)
+    total = sum(m["size"] for m in items)
+    for m in items:
+        by_target[m["target"]] = by_target.get(m["target"], 0) + m["size"]
     problems = []
     for tid, need_bytes in by_target.items():
         free = next((t["free"] for t in backup_targets(cfg, "") if t["id"] == tid), 0)
@@ -178,10 +192,6 @@ def build_plan(db: DB, cfg: Config, group_ids: list, target_id: str | None = Non
             problems.append(f"{cfg.location(tid).name} needs {need_bytes:,} bytes but has {free:,} free")
     return {"items": items, "bytes": total, "count": len(items), "skipped": skipped, "problems": problems,
             "by_target": {cfg.location(k).name: v for k, v in by_target.items()}}
-
-
-def _safe_name(s: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in " ._-" else "_" for ch in s).strip() or "Location"
 
 
 def duplicates(db: DB, cfg: Config, limit: int = 200) -> dict:

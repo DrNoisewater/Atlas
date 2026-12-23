@@ -21,10 +21,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Test engine
+        shell: bash     # stops at the first failing test; PowerShell only looks at the last one
         run: |
-          python tests/make_fake_drives.py "$env:RUNNER_TEMP\fake"
-          python tests/test_engine.py "$env:RUNNER_TEMP\fake"
-          python tests/test_cleanup.py "$env:RUNNER_TEMP\fakec"
+          python tests/make_fake_drives.py "$RUNNER_TEMP/fake"
+          python tests/test_engine.py "$RUNNER_TEMP/fake"
+          python tests/test_cleanup.py "$RUNNER_TEMP/fakec"
+          python tests/test_backup.py "$RUNNER_TEMP/fakeb"
       - name: Build Atlas.exe
         run: |
           pip install pyinstaller
