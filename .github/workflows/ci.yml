@@ -27,6 +27,7 @@ jobs:
           python tests/test_engine.py "$RUNNER_TEMP/fake"
           python tests/test_cleanup.py "$RUNNER_TEMP/fakec"
           python tests/test_backup.py "$RUNNER_TEMP/fakeb"
+          python tests/test_updater.py
       - name: Build Atlas.exe
         run: |
           pip install pyinstaller

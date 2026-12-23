@@ -11,17 +11,23 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from . import __version__
+from .schedule import _quote
 
 REPO = "DrNoisewater/Atlas"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
+PAGE = f"https://github.com/{REPO}/releases/latest"
 ASSET = "Atlas.exe"
 CHECK_EVERY = 6 * 3600
 
@@ -34,30 +40,80 @@ def frozen() -> bool:
     return bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
 
 
+def fetch(url: str, dest: Path, accept: str, timeout: int) -> None:
+    """Save `url` as `dest`. Python only trusts certificates Windows has already stored and doesn't know every kind
+    of proxy, so when it can't connect, Windows gets a try with its own networking (certificates are still checked)."""
+    try:
+        req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "Atlas-updater"})
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        return
+    except urllib.error.HTTPError:
+        raise                       # GitHub was reached and said no
+    except OSError as e:
+        if sys.platform != "win32":
+            raise
+        first = e
+    script = ("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+              "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
+              f"Invoke-WebRequest -UseBasicParsing -Uri {_quote(url)} -OutFile {_quote(str(dest))} "
+              f"-UserAgent 'Atlas-updater' -Headers @{{Accept={_quote(accept)}}} -TimeoutSec {timeout}")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                           timeout=timeout * 10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        raise first from None
+    if r.returncode:
+        raise first
+
+
+def reason(e: Exception) -> str:
+    """What went wrong, in words that say what to do about it."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code == 429 or e.headers.get("X-RateLimit-Remaining") == "0":
+            return "GitHub is limiting requests from your network. Try again in an hour"
+        return f"GitHub answered with error {e.code}"
+    if isinstance(e, RuntimeError):
+        return str(e)
+    inner = getattr(e, "reason", e)
+    if isinstance(inner, ssl.SSLError):
+        return "Couldn't make a secure connection to GitHub. Antivirus or a network filter may be in the way"
+    if isinstance(inner, socket.gaierror):
+        return "Couldn't find GitHub. Check the internet connection"
+    if isinstance(inner, TimeoutError):
+        return "GitHub didn't answer in time"
+    if isinstance(inner, PermissionError):
+        return "A firewall is stopping Atlas from using the internet"
+    return "Couldn't connect to GitHub"
+
+
 class Updater:
     def __init__(self, home: Path):
         self.dir = Path(home) / "update"
         self.lock = threading.Lock()
-        self.state = {"current": __version__, "latest": None, "available": False, "notes": "", "url": "",
-                      "can_install": frozen(), "checked": None, "error": None, "busy": False, "stage": ""}
+        self.state = {"current": __version__, "latest": None, "available": False, "notes": "", "url": PAGE,
+                      "can_install": frozen(), "checked": None, "error": None, "detail": "", "busy": False, "stage": ""}
         self._asset = None
 
     # ---------------------------------------------------------------- check
     def check(self) -> dict:
         try:
-            req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json",
-                                                       "User-Agent": "Atlas-updater"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                rel = json.load(r)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            info = self.dir / f"latest-{threading.get_ident()}.json"
+            try:
+                fetch(API, info, "application/vnd.github+json", 15)
+                rel = json.loads(info.read_text(encoding="utf-8"))
+            finally:
+                info.unlink(missing_ok=True)
             tag = rel.get("tag_name", "")
             self._asset = next((a for a in rel.get("assets", []) if a.get("name") == ASSET), None)
             self.state.update(latest=tag.lstrip("v"), notes=(rel.get("body") or "")[:4000],
-                              url=rel.get("html_url", ""), error=None,
+                              url=rel.get("html_url") or PAGE, error=None, detail="",
                               available=bool(tag) and parse(tag) > parse(__version__))
             if self.state["available"] and not self._asset:
                 self.state["can_install"] = False
         except Exception as e:  # noqa: BLE001  (offline, rate-limited, no releases yet)
-            self.state["error"] = str(e)
+            self.state.update(error=reason(e), detail=str(e)[:300])
         self.state["checked"] = time.time()
         return self.state
 
@@ -90,13 +146,9 @@ class Updater:
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             new = self.dir / "Atlas.new.exe"
-            h = hashlib.sha256()
-            req = urllib.request.Request(self._asset["browser_download_url"],
-                                         headers={"User-Agent": "Atlas-updater", "Accept": "application/octet-stream"})
-            with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as f:
-                while chunk := r.read(1 << 20):
-                    f.write(chunk)
-                    h.update(chunk)
+            fetch(self._asset["browser_download_url"], new, "application/octet-stream", 60)
+            with open(new, "rb") as f:
+                h = hashlib.file_digest(f, "sha256")
             size = new.stat().st_size
             if self._asset.get("size") and size != self._asset["size"]:
                 raise RuntimeError("Download was incomplete")
@@ -123,4 +175,4 @@ class Updater:
                              creationflags=0x00000008 | 0x00000200 | 0x08000000)  # detached, new group, no window
             quit_fn()
         except Exception as e:  # noqa: BLE001
-            self.state.update(busy=False, stage="", error=str(e))
+            self.state.update(busy=False, stage="", error=reason(e), detail=str(e)[:300])
