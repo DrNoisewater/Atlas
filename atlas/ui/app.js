@@ -533,27 +533,30 @@ async function renderSettings() {
 }
 
 // ------------------------------------------------------------------ updates
-let updateDismissed = null;
+let updateDismissed = null, updateFailed = false;   // failed: you asked for a check and it didn't work
 function showUpdate(u) {
+  if (!u.error || u.available) updateFailed = false;
   $("#ver").textContent = "v" + u.current + (u.busy ? " · updating…" : "");
   const box = $("#update");
-  box.hidden = !u.available || updateDismissed === u.latest;
+  box.hidden = !updateFailed && (!u.available || updateDismissed === u.latest);
   if (box.hidden) return;
-  $("#update-title").textContent = `Atlas ${u.latest} is available`;
-  $("#update-msg").textContent = u.busy ? `${u.stage}…` : u.error ? `Problem: ${u.error}` :
+  $("#update-led").className = "led " + (u.error ? "risk" : "safe");
+  $("#update-title").textContent = updateFailed ? "Couldn't check for updates" : `Atlas ${u.latest} is available`;
+  $("#update-msg").textContent = updateFailed ? `${u.error}. You can still download it with your browser. Details: ${u.detail}` : u.busy ? `${u.stage}…` : u.error ? `Problem: ${u.error}` :
     u.can_install ? `You have ${u.current}. Atlas will close, update and reopen.` : `You have ${u.current}.`;
   $("#update-notes").href = u.url || "#";
-  $("#update-go").hidden = !u.can_install;
+  $("#update-notes").textContent = updateFailed || (u.error && !u.busy) ? "Download from GitHub" : "What's new";
+  $("#update-go").hidden = updateFailed || !u.can_install;
   $("#update-go").disabled = !!u.busy;
 }
 async function pollUpdate() { try { showUpdate(await api("update")); } catch (e) { /* offline is fine */ } }
 $("#ver").onclick = async () => {
   $("#ver").textContent = "Checking…";
   const u = await api("update/check", {});
-  updateDismissed = null; showUpdate(u);
-  if (!u.available) toast(u.error ? "Couldn't reach GitHub to check for updates" : `Atlas ${u.current} is the latest version`);
+  updateDismissed = null; updateFailed = !!u.error && !u.available; showUpdate(u);
+  if (!u.available && !u.error) toast(`Atlas ${u.current} is the latest version`);
 };
-$("#update-later").onclick = async () => { updateDismissed = (await api("update")).latest; $("#update").hidden = true; };
+$("#update-later").onclick = async () => { updateFailed = false; updateDismissed = (await api("update")).latest; $("#update").hidden = true; };
 $("#update-go").onclick = async () => {
   const r = await api("update/install", {});
   if (!r.ok) return toast(r.error);

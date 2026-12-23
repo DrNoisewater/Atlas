@@ -19,5 +19,9 @@ Working notes for whoever picks this up next. Keep it short; what the app does i
 - Setting an older version aside repoints other files that shared that copy (`copier.set_aside`), then `run` copies them again.
   "Delete old versions" keeps a version that is still some file's only backup.
 
+## Update check
+- 0.1.0 said "Couldn't reach GitHub" on the owner's PC; the cause isn't known, because it hid the reason. `updater.fetch` now retries
+  through PowerShell when Python can't connect, and the banner shows the reason, the raw error and a download link.
+
 ## Not tried yet
 - On real Windows: the daily scheduled task, following a drive that changes letter, paths over 260 characters.
