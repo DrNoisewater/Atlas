@@ -49,6 +49,7 @@ jobs:
           python tests/make_fake_drives.py "$RUNNER_TEMP/fake"
           python tests/test_engine.py "$RUNNER_TEMP/fake"
           python tests/test_cleanup.py "$RUNNER_TEMP/fakec"
+          python tests/test_backup.py "$RUNNER_TEMP/fakeb"
       - name: Build Atlas.exe
         if: steps.v.outputs.skip != 'true'
         run: |

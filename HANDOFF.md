@@ -1,0 +1,21 @@
+# Status
+
+Working notes for whoever picks this up next. Keep it short; what the app does is in README.md.
+
+## Done on `claude/brave-hawking-pasavk`
+- Dedicated backup (`backup.py`), daily schedule (`schedule.py`), Same files (`matches.py`), Organize + undo (`organize.py`),
+  file name checks (`naming.py`), one-job-at-a-time lock (`lock.py`), their pages (`ui/files.js`).
+- Fixed in the existing code: nested/aliased locations counted twice and offered as duplicates, projects backed up incomplete,
+  small files hashed differently by scan and copy, unreadable folders treated as deleted, stale matches after copying a changed file.
+
+## Decisions
+- Loose files match by content; projects must be whole in one place. A project missing one "duplicate" file can't be opened.
+- The backup never overwrites or deletes. Changed files push the old one into `.atlas-versions`.
+- Files inside `Atlas Backup` are never "originals" and never offered by Clean up.
+- Combining a code project never touches the working project; differing files go to "<name> - other versions" beside it.
+- Results that read the whole index are cached until `meta.rev` changes (`DB.bump`). About 10 s for 400,000 files uncached.
+- Index upgrade: `hash_scheme` 2 re-reads files under 128 KB once, on the first scan after updating.
+
+## Not tried yet
+- The pages in a browser. Only a code check (syntax, undefined names) was done.
+- On real Windows: the daily scheduled task, following a drive that changes letter, paths over 260 characters.

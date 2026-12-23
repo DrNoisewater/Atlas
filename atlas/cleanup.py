@@ -15,7 +15,7 @@ import shutil
 import sys
 import time
 
-from .config import Config, TRASH_DIR, norm
+from .config import Config, TRASH_DIR, lp, norm
 from .coverage import _prepare, CATEGORY_LABELS
 from .db import DB
 from .scanner import full_hash
@@ -63,7 +63,8 @@ def duplicate_candidates(db: DB, cfg: Config, min_size: int = 64 * 1024) -> list
     for ckey in keys:
         rows = c.execute("SELECT id, loc, rel, name, dir, size, mtime, project, hidden FROM files WHERE ckey=?",
                          (ckey,)).fetchall()
-        rows = [r for r in rows if r["loc"] in roles]
+        # the backup's own copies are never "extra", and never count as the copy to keep
+        rows = [r for r in rows if r["loc"] in roles and not cfg.in_vault(r["rel"])]
         if len(rows) < 2:
             continue
         best_per_dev = {}
@@ -200,7 +201,7 @@ def big_and_old(db: DB, cfg: Config) -> dict:
         return [{"id": f"f:{r['id']}", "path": _abs(cfg, r["loc"], r["rel"]), "location": names.get(r["loc"], "?"),
                  "name": r["name"], "size": r["size"], "mtime": r["mtime"], "category": r["category"],
                  "copies": r["devs"] or 1, "protected": bool(r["p"]), "only_copy": bool(r["p"]) and (r["devs"] or 1) < need}
-                for r in rows if r["loc"] in names]
+                for r in rows if r["loc"] in names and not cfg.in_vault(r["rel"])]
 
     base = """SELECT f.id, f.loc, f.rel, f.name, f.size, f.mtime, f.category, ct.devs, ct.p FROM files f
               LEFT JOIN content ct ON ct.ckey=f.ckey WHERE f.hidden=0 AND f.project IS NULL"""
@@ -273,20 +274,36 @@ def _hide(path: str) -> None:
             pass
 
 
-def _check_safety(db: DB, cfg: Config, row, removing: set, allow_only_copy: bool) -> None:
+def _still_there(path: str, size: int) -> bool:
+    try:
+        return os.path.getsize(lp(path)) == size
+    except OSError:
+        return False
+
+
+def _check_safety(db: DB, cfg: Config, row, removing: set, allow_only_copy: bool, need_copy: bool = False) -> None:
     """Raise Refused if removing this file would lose something you protect.
 
     * Important (protected) content may never drop below the required number of drives,
       unless you explicitly chose "remove even if it's the only copy".
+    * Copies only count if they are really there right now, not just in the index.
     * Whenever another copy is what makes removal safe, that copy is re-read and compared first.
+    * need_copy: refuse anything without a confirmed identical copy, important or not.
     """
+    if cfg.in_vault(row["rel"]):
+        raise Refused("this is part of your backup")
+    if not row["size"]:
+        return                       # an empty file holds nothing to lose
     devs = {l.id: l.device_key() for l in cfg.locations}
     others = []
     if row["ckey"] and row["ckey"].startswith("h:"):
         others = [o for o in db.q("SELECT id, loc, rel, size, protected FROM files WHERE ckey=? AND id<>?",
                                   (row["ckey"], row["id"])) if o["id"] not in removing and o["loc"] in devs]
+        # the same file reached under a second name (nested folders, mapped drives, links) is not another copy
+        others = [o for o in others if not _same_file(_abs(cfg, row["loc"], row["rel"]), _abs(cfg, o["loc"], o["rel"]))]
     important = bool(row["protected"]) or any(o["protected"] for o in others)
     before = len({devs.get(row["loc"])} | {devs[o["loc"]] for o in others})
+    others = [o for o in others if _still_there(_abs(cfg, o["loc"], o["rel"]), row["size"])]
     after = len({devs[o["loc"]] for o in others})
     if important and after < min(before, cfg.rules.copies_required) and not allow_only_copy:
         raise Refused("this would leave an important file with too few copies")
@@ -295,20 +312,29 @@ def _check_safety(db: DB, cfg: Config, row, removing: set, allow_only_copy: bool
         for o in others:
             op = _abs(cfg, o["loc"], o["rel"])
             try:
-                if os.path.getsize(op) == row["size"] and full_hash(op) == mine:
+                if os.path.getsize(lp(op)) == row["size"] and full_hash(op) == mine:
                     return
             except OSError:
                 continue
-        if important and not allow_only_copy:
+        if need_copy or (important and not allow_only_copy):
             raise Refused("couldn't confirm another identical copy still exists")
+    elif need_copy:
+        raise Refused("there's no other copy of this file")
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(lp(a), lp(b))
+    except OSError:
+        return False
 
 
 def _move(src: str, dst: str) -> None:
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.makedirs(lp(os.path.dirname(dst)), exist_ok=True)
     try:
-        os.replace(src, dst)          # same volume: instant
+        os.replace(lp(src), lp(dst))          # same volume: instant
     except OSError:
-        shutil.move(src, dst)
+        shutil.move(lp(src), lp(dst))
 
 
 def _prune_empty_parents(path: str, root: str) -> None:
@@ -316,14 +342,14 @@ def _prune_empty_parents(path: str, root: str) -> None:
     d = os.path.dirname(path)
     while norm(d).startswith(root) and norm(d) != root:
         try:
-            os.rmdir(d)               # only succeeds when empty
+            os.rmdir(lp(d))           # only succeeds when empty
         except OSError:
             return
         d = os.path.dirname(d)
 
 
 def move_to_trash(db: DB, cfg: Config, ids: list, allow_only_copy: bool = False,
-                  progress=lambda *a: None, cancel=lambda: False) -> dict:
+                  progress=lambda *a: None, cancel=lambda: False, need_copy: bool = False) -> dict:
     """Move items (f:<file id> / j:<junk id>) into .atlas-trash. Safety rules are re-checked here."""
     conn = db.conn
     batch = time.strftime("%Y-%m-%d %H%M%S") + f" {os.urandom(2).hex()}"
@@ -342,7 +368,7 @@ def move_to_trash(db: DB, cfg: Config, ids: list, allow_only_copy: bool = False,
                     raise Refused("no longer in the index")
                 loc = cfg.location(row["loc"])
                 rel, size, is_dir = row["rel"], row["size"], False
-                _check_safety(db, cfg, row, removing, allow_only_copy)
+                _check_safety(db, cfg, row, removing, allow_only_copy, need_copy)
             elif kind == "j":
                 row = db.one("SELECT * FROM junk WHERE id=?", (int(num),))
                 if not row:
@@ -354,7 +380,7 @@ def move_to_trash(db: DB, cfg: Config, ids: list, allow_only_copy: bool = False,
             if not loc:
                 raise Refused("location was removed")
             src = os.path.join(loc.path, rel)
-            if not os.path.exists(src):
+            if not os.path.lexists(lp(src)):
                 raise Refused("already gone")
             trash_root = os.path.join(loc.path, TRASH_DIR)
             if not os.path.isdir(trash_root):
@@ -399,7 +425,7 @@ def restore(db: DB, ids: list | None = None, batch: str | None = None) -> dict:
     ok, problems = 0, []
     for r in rows:
         try:
-            if os.path.exists(r["orig"]):
+            if os.path.exists(lp(r["orig"])):
                 raise OSError("something new is already at the original path")
             _move(r["trash_path"], r["orig"])
             tp = r["trash_path"]
@@ -425,21 +451,51 @@ def purge(db: DB, ids: list | None = None, batch: str | None = None, everything:
     else:
         rows = db.q(f"SELECT * FROM trash WHERE state='trashed' AND id IN ({','.join('?' * len(ids or []))})", ids or [])
     freed, problems = 0, []
+
+    def root_of(p):
+        return p[: p.index(TRASH_DIR) + len(TRASH_DIR)]
+
     for r in rows:
         p = r["trash_path"]
         if TRASH_DIR not in p:          # belt and braces: only ever delete inside the trash folder
             problems.append({"path": p, "error": "outside Atlas Trash"})
             continue
         try:
-            if os.path.isdir(p):
-                shutil.rmtree(p)
-            elif os.path.exists(p):
-                os.remove(p)
-            root = p[: p.index(TRASH_DIR) + len(TRASH_DIR)]
-            _prune_empty_parents(p, root)
+            if os.path.isdir(lp(p)):
+                shutil.rmtree(lp(p))
+            elif os.path.exists(lp(p)):
+                os.remove(lp(p))
+            elif not os.path.isdir(os.path.dirname(root_of(p))):
+                raise OSError("that drive isn't connected")
+            _prune_empty_parents(p, root_of(p))
             conn.execute("UPDATE trash SET state='purged' WHERE id=?", (r["id"],))
             freed += r["size"] or 0
         except OSError as e:
             problems.append({"path": p, "error": str(e)})
     conn.commit()
     return {"freed": freed, "count": len(rows) - len(problems), "problems": problems}
+
+
+def adopt_trash(db: DB, cfg: Config) -> int:
+    """List items sitting in .atlas-trash that the index doesn't know (it was rebuilt), so they can be put back."""
+    known = {r[0] for r in db.q("SELECT DISTINCT batch FROM trash")}
+    rows = []
+    for l in cfg.locations:
+        base = os.path.join(l.path, TRASH_DIR)
+        try:
+            batches = [b for b in os.listdir(base) if b not in known]
+        except OSError:
+            continue
+        for b in batches:
+            for d, _, names in os.walk(lp(os.path.join(base, b))):
+                for f in names:
+                    p = os.path.join(d, f)
+                    rel = os.path.relpath(p, lp(os.path.join(base, b)))
+                    try:
+                        rows.append((b, os.stat(p).st_ctime, l.id, os.path.join(l.path, rel), os.path.join(base, b, rel),
+                                     os.path.getsize(p), 0, "found in trash"))
+                    except OSError:
+                        pass
+    db.conn.executemany("INSERT INTO trash(batch,ts,loc,orig,trash_path,size,is_dir,reason) VALUES(?,?,?,?,?,?,?,?)", rows)
+    db.conn.commit()
+    return len(rows)

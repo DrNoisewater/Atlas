@@ -10,6 +10,8 @@ Best practices it applies:
 from __future__ import annotations
 
 import os
+import re
+import time
 
 from .config import Config
 from .coverage import _prepare, CATEGORY_LABELS
@@ -35,10 +37,52 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
 
     locs = {l.id: l for l in cfg.locations}
     backups = [l for l in cfg.locations if l.role == "backup"]
-    if not backups:
-        add("high", "No backup drive is set up",
-            "Mark your 6 TB HDD and the server share as Backup in Settings so Atlas knows where copies should go.",
-            "settings")
+    home = cfg.home()
+    if not home:
+        add("high", "Pick one drive or server as your backup",
+            "Atlas then keeps a full copy of everything that matters there, with one button or on a daily schedule.", "coverage")
+    else:
+        last = db.last_run("backup")
+        good = db.one("SELECT MAX(ts) FROM runs WHERE kind='backup' AND status IN ('ok','partial')")[0]
+        days = (time.time() - good) / 86400 if good else None
+        if last and last["status"] in ("failed", "paused"):
+            add("high", "The last backup didn't finish", last["message"], "coverage")
+        elif days is None:
+            add("high", f"Nothing has been backed up to {home.name} yet", "Open Backups and press Back up now.", "coverage")
+        elif days > 7:
+            add("high", f"Last backup was {int(days)} days ago", "Turn on the daily backup so you don't have to remember.", "coverage")
+        elif not cfg.backup.auto and not cfg.backup.schedule:
+            add("medium", "Backups only run when you press the button",
+                "Turn on automatic backups on the Backups page and forget about it.", "coverage")
+        check = db.last_run("verify")
+        if check and check["status"] == "failed":
+            add("high", "Some backup copies are damaged", check["message"], "coverage")
+
+    # ---- things that look like two drives but aren't
+    disk_of = {}
+    for d in disks or []:
+        for letter in d.get("letters") or []:
+            disk_of[letter[:1].upper()] = (d.get("number"), d.get("name"))
+    for i, a in enumerate(cfg.locations):
+        for b in cfg.locations[i + 1:]:
+            if a.device_key() == b.device_key():
+                continue
+            da = disk_of.get(a.path[:1].upper()) if a.path[1:2] == ":" else None
+            db_ = disk_of.get(b.path[:1].upper()) if b.path[1:2] == ":" else None
+            ha, hb = (re.match(r"^\\\\([^\\]+)\\", x.path) for x in (a, b))
+            if da and da == db_:
+                add("high", f"{a.name} and {b.name} are the same physical disk",
+                    f"Both are on {da[1]}, so if it dies you lose both. Give them the same name under Physical disk so copies "
+                    "between them stop counting as safe.", "settings")
+            elif ha and hb and ha[1].lower() == hb[1].lower() and not (a.device or b.device):
+                add("medium", f"{a.name} and {b.name} are on the same server",
+                    "If they share the same disks, give both the same name under Physical disk so they count as one.", "settings")
+
+    # ---- drives nobody has seen in a while
+    for r in db.q("SELECT loc, last_scan FROM loc_state WHERE last_scan<?", (time.time() - 45 * 86400,)):
+        if r["loc"] in locs and locs[r["loc"]].enabled:
+            add("medium", f"{locs[r['loc']].name} hasn't been checked for {int((time.time() - r['last_scan']) / 86400)} days",
+                "Copies on it still count, but nobody knows if they're readable. Plug it in and scan.")
 
     # ---- space
     for l in cfg.locations:
@@ -67,7 +111,7 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
     # originals living only on a backup drive
     for l in backups:
         r = c.execute(f"""SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM files f JOIN content ct ON ct.ckey=f.ckey
-                          WHERE f.loc=? AND ct.p=1 AND ct.devs<{need}""", (l.id,)).fetchone()
+                          WHERE f.loc=? AND f.protected=1 AND ct.devs<{need}""", (l.id,)).fetchone()
         if r[0]:
             add("medium", f"{l.name} is holding {r[0]:,} originals",
                 f"{_gb(r[1])} exists only on your backup drive. A backup drive should hold copies, not the only "
@@ -99,19 +143,20 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
     projects = c.execute("""SELECT DISTINCT loc, project FROM files WHERE project IS NOT NULL AND project<>'.'""").fetchall()
     by_name: dict = {}
     for p in projects:
+        if cfg.in_vault(p["project"]):
+            continue
         by_name.setdefault(os.path.basename(p["project"]).lower(), []).append(p)
     scattered = [(n, v) for n, v in by_name.items() if len(v) >= 3 and n not in ("src", "app", "test", "tests")]
     for name, v in sorted(scattered, key=lambda x: -len(x[1]))[:5]:
         where = ", ".join(f"{locs[p['loc']].name if p['loc'] in locs else p['loc']}\\{p['project']}" for p in v[:4])
         add("low", f"“{name}” exists in {len(v)} places",
-            f"Pick one canonical home (e.g. a single Code folder) and let backups make the copies. Found: {where}",
-            "search", "scatter")
+            f"Pick one home for it and let the backup make the copies. Same files shows what differs. Found: {where}",
+            "matches", "scatter")
 
     # ---- versioning / 3-2-1
-    add("medium", "Copies aren't versions",
-        "A mirrored copy also mirrors deletions, corruption and ransomware. Use Kopia for versioned, deduplicated "
-        "snapshots of your protected folders to the 6 TB drive and the server. Atlas generated a starting script.",
-        "kopia", "kopia")
+    add("low", "Want hourly snapshots too?",
+        "Atlas keeps older versions of files that change between backups. For work you'd hate to lose an hour of, Kopia adds "
+        "compressed snapshots all day long. Atlas generated a starting script.", "kopia", "kopia")
     add("low", "Nothing is off-site yet",
         "3-2-1 means one copy outside the house. Pushing code to GitHub covers projects; for photos, a Kopia repo on "
         "Backblaze B2 or similar costs a few dollars a month.", None)
@@ -121,7 +166,7 @@ def recommendations(db: DB, cfg: Config, disks: list | None = None) -> list:
 def suggested_layout(cfg: Config) -> list:
     """One job per drive."""
     jobs = {"primary": "Work: OS, apps, and your active files",
-            "backup": "Backups only — versioned Kopia snapshots plus Atlas copies",
+            "backup": "Copies only — never the only home of anything",
             "games": "Games only — safe to wipe and reinstall",
             "scratch": "Downloads and temp — nothing here is protected"}
     out = []

@@ -32,9 +32,11 @@ const date = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: "
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on"), 2600); }
 
 let STATE = null;
+// Anything a click started that went wrong says so, instead of doing nothing.
+window.addEventListener("unhandledrejection", (e) => { if (e.reason && e.reason.message && !/fetch/i.test(e.reason.message)) toast(e.reason.message); });
 
 // ------------------------------------------------------------------ routing
-const views = { overview: renderOverview, search: renderSearchIdle, coverage: renderCoverage, cleanup: renderCleanup, plan: renderPlan, settings: renderSettings };
+const views = { overview: renderOverview, search: renderSearchIdle, coverage: () => renderBackups(), matches: () => renderMatches(), organize: () => renderOrganize(), cleanup: renderCleanup, plan: renderPlan, settings: renderSettings };
 function go() {
   const v = (location.hash.slice(1) || "overview").split("?")[0];
   $$(".view").forEach((el) => el.classList.toggle("on", el.id === "view-" + v));
@@ -51,7 +53,7 @@ async function pollJob() {
     const box = $("#job");
     box.hidden = !j.running;
     if (j.running) {
-      const titles = { clean: "Moving to Atlas Trash", purge: "Emptying trash", junk: "Measuring rebuildable folders", scan: "Scanning", "quick-hash": "Matching files", "full-hash": "Confirming matches", match: "Matching", vocab: "Indexing words", copy: "Copying" };
+      const titles = { compare: "Comparing with the backup", verify: "Checking backup copies", restore: "Restoring", organize: "Moving files", clean: "Moving to Atlas Trash", purge: "Emptying trash", junk: "Measuring rebuildable folders", scan: "Scanning", "quick-hash": "Matching files", "full-hash": "Confirming matches", match: "Matching", vocab: "Indexing words", copy: "Copying" };
       $("#job-title").textContent = titles[j.stage] || (j.kind === "copy" ? "Copying" : "Scanning");
       $("#job-msg").textContent = j.msg || "";
       const bar = $(".job-bar");
@@ -60,7 +62,10 @@ async function pollJob() {
     }
     if (lastJobRunning && !j.running) {
       if (j.error) toast(j.error === "Cancelled" ? "Stopped" : "Problem: " + j.error);
-      else if (j.kind === "copy" && j.result) toast(`Copied ${n(j.result.copied)} files${j.result.failed ? `, ${j.result.failed} failed` : ""}`);
+      else if (j.result && j.result.message) toast(j.result.message);
+      else if (j.result && j.result.backup) toast(j.result.backup.message);
+      else if (j.kind === "verify" && j.result) toast(j.result.damaged.length + j.result.missing.length ? `Found ${n(j.result.damaged.length + j.result.missing.length)} damaged or missing copies. Run a backup to replace them` : `${n(j.result.checked)} copies read back fine`);
+      else if (["copy", "combine"].includes(j.kind) && j.result) toast(`Copied ${n(j.result.copied)} files${j.result.failed ? `, ${j.result.failed} failed` : ""}`);
       else if (j.kind === "clean" && j.result) toast(`Moved ${n(j.result.moved)} items (${bytes(j.result.bytes)}) to Atlas Trash${j.result.refused ? `. Kept ${n(j.result.refused)} that weren't safe to remove` : ""}`);
       else if (j.kind === "purge" && j.result) toast(`Freed ${bytes(j.result.freed)}`);
       else toast("Scan finished");
@@ -76,11 +81,22 @@ async function refreshState() {
   STATE = await api("state");
   $("#scan-foot").innerHTML = `<span>Scanned ${ago(STATE.last_scan)}</span><button class="small" id="scan-now">Scan now</button>`;
   $("#scan-now").onclick = startScan;
-  try { const s = await api("summary"); $("#nav-risk").textContent = s.risk_items ? (s.risk_items > 999 ? Math.round(s.risk_items / 1000) + "k" : s.risk_items) : ""; } catch {}
+  try {
+    const [s, b] = await Promise.all([api("summary"), api("backup")]);
+    const left = b.home && b.pending ? b.pending.files : s.risk_items;
+    $("#nav-risk").textContent = left ? (left > 999 ? Math.round(left / 1000) + "k" : left) : "";
+  } catch {}
 }
 async function startScan() {
   if (!STATE.locations.length) { location.hash = "settings"; return; }
-  const r = await api("scan", {}); if (!r.ok) toast("Already working on something"); else { lastJobRunning = true; pollJob(); }
+  jobStarted(await api("scan", {}));
+}
+
+function jobStarted(r, msg) {
+  if (!r.ok) { toast(r.error || "Atlas is already working on something. Try again when it's done"); return false; }
+  if (msg) toast(msg);
+  lastJobRunning = true;
+  return true;
 }
 
 // ------------------------------------------------------------------ overview
@@ -96,9 +112,12 @@ async function renderOverview() {
     el.innerHTML = `<div class="empty"><h2>Ready for the first scan</h2><p>The first pass reads every file name on every drive, then matches identical files by content. Later scans only look at what changed.</p><p><button class="primary" id="first-scan">Scan all drives</button></p></div>`;
     $("#first-scan").onclick = startScan; return;
   }
-  const [s, recs] = await Promise.all([api("summary"), api("recs")]);
-  const safe = s.risk_items === 0;
-  const head = safe
+  const [s, recs, b] = await Promise.all([api("summary"), api("recs"), api("backup")]);
+  const ready = b.home && !b.problem;
+  const safe = b.home ? ready && b.pending.files === 0 : s.risk_items === 0;
+  const head = b.home
+    ? b.problem ? `${esc(b.name)} isn't ready to back up to.` : safe ? `Everything you protect is on ${esc(b.name)}.` : `${n(b.pending.files)} file${b.pending.files === 1 ? "" : "s"} not on ${esc(b.name)} yet.`
+    : safe
     ? `Everything you protect is on ${s.copies_required} or more drives.`
     : `${n(s.risk_items)} important file${s.risk_items === 1 ? "" : "s"} live on only one drive.`;
   const bays = STATE.locations.map((l) => bay(l, s.per_location[l.id] || {}, recs.disks)).join("");
@@ -107,15 +126,16 @@ async function renderOverview() {
   el.innerHTML = `
     <div class="hero">
       <div><h1><span class="led ${safe ? "safe" : "risk"}"></span><span>${head}</span></h1>
-        <p class="sub">${bytes(s.risk_bytes)} needs a second copy. ${bytes(s.safe_bytes)} is already on two drives. ${n(s.files)} files indexed in ${STATE.locations.length} locations.</p>
+        <p class="sub">${b.home ? `${b.problem ? esc(b.problem) + ". " : ""}Last backup ${ago(b.last_ok)}. ` : ""}${bytes(s.risk_bytes)} needs a second copy. ${bytes(s.safe_bytes)} is already on two drives. ${n(s.files)} files indexed in ${STATE.locations.length} locations.</p>
       </div>
-      <div>${safe ? "" : `<button class="primary" onclick="location.hash='coverage'">Review what needs copying</button>`}</div>
+      <div>${ready ? `<button class="primary" id="ov-backup">Back up now</button>` : `<button class="primary" onclick="location.hash='coverage'">${b.home ? "Open Backups" : "Choose a backup drive"}</button>`}</div>
     </div>
     <div class="rack">${bays}</div>
     <div class="legend"><span><i style="background:var(--led-safe)"></i>On ${s.copies_required}+ drives</span><span><i style="background:var(--led-risk)"></i>Only copy</span><span><i style="background:var(--seg-used)"></i>Other files</span><span><i style="background:var(--seg-off)"></i>Free</span></div>
     <h2>What you protect</h2><div class="ledger">${rows || `<div class="ledger-row muted">Nothing protected yet. Check your rules under Drives &amp; rules.</div>`}</div>
     <h2>Recommended next</h2><ul class="recs">${recs.recs.slice(0, 4).map(recItem).join("")}</ul>`;
   bindRecs(el);
+  if ($("#ov-backup")) $("#ov-backup").onclick = () => backUp();
 }
 
 function mini(safe, total) {
@@ -146,7 +166,7 @@ function bay(l, pl, disks) {
 }
 
 function recItem(r) {
-  const label = { coverage: "Review", duplicates: "Clean up", search: "Show files", settings: "Open settings", kopia: "See script" }[r.action];
+  const label = { coverage: "Review", duplicates: "Clean up", search: "Show files", settings: "Open settings", kopia: "See script", matches: "Same files" }[r.action];
   return `<li><span class="led ${r.severity}"></span><div><h3>${esc(r.title)}</h3><p>${esc(r.detail)}</p></div>
     <div>${label ? `<button class="small" data-act="${r.action}" data-kind="${r.kind}">${label}</button>` : ""}</div></li>`;
 }
@@ -226,8 +246,8 @@ document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.
 window.addEventListener("focus", () => { if (!document.querySelector("dialog[open]") && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) q.focus(); });
 
 // ------------------------------------------------------------------ coverage
-async function renderCoverage() {
-  const el = $("#view-coverage");
+// Shown under the drive picker until one drive is chosen as the backup.
+async function renderCoverage(el) {
   el.innerHTML = `<p class="muted">Finding files with only one copy…</p>`;
   const { groups, targets } = await api("risk");
   if (!groups.length) {
@@ -235,7 +255,7 @@ async function renderCoverage() {
   }
   const catLabel = { code: "Code", photos: "Photos", documents: "Work", creative: "Creative", other: "Other", video: "Video", audio: "Audio" };
   el.innerHTML = `
-    <h1>Needs a second copy</h1>
+    <h2>Or copy folders one at a time</h2>
     <p class="muted">These folders hold files that exist on just one drive. Matching is by content, so a photo already sitting in a differently named folder on the server is counted as backed up. Pick what to copy. Nothing happens until you approve the plan, and copying never overwrites or removes anything.</p>
     <table style="margin-top:18px"><thead><tr><th style="width:36px"><input type="checkbox" id="all" aria-label="Select all"></th><th>Folder</th><th>Drive</th><th>Kind</th><th class="r">Files</th><th class="r">Size</th><th></th></tr></thead>
     <tbody>${groups.map((g, i) => `<tr class="group" data-i="${i}"><td><input type="checkbox" class="pick" value="${esc(g.id)}" data-bytes="${g.bytes}"></td>
@@ -278,7 +298,7 @@ async function reviewPlan() {
   $("#m-go").onclick = async () => {
     const r = await api("copy", { groups, target });
     $("#modal").close();
-    if (r.ok) { toast(`Copying ${n(r.count)} files…`); lastJobRunning = true; pollJob(); } else toast(r.problems ? r.problems[0] : "Already working on something");
+    if (r.problems) toast(r.problems[0]); else jobStarted(r, `Copying ${n(r.count)} files…`);
   };
 }
 
@@ -416,9 +436,9 @@ async function cleanTrash(body, sum) {
     toast(`Put back ${n(r.restored)} items${r.problems.length ? `, ${r.problems.length} couldn't be` : ""}. Rescan to update search.`); renderCleanup();
   }));
   $$("[data-purge]", body).forEach((b) => (b.onclick = () => confirmBox("Delete these permanently?", "They can't be put back after this.", "Delete permanently",
-    async () => { await api("cleanup/purge", { batch: b.dataset.purge }); lastJobRunning = true; pollJob(); })));
+    async () => { jobStarted(await api("cleanup/purge", { batch: b.dataset.purge })); })));
   $("#trash-empty").onclick = () => confirmBox(`Empty Atlas Trash (${bytes(sum.trash.bytes)})?`, "Everything in it is deleted permanently from every drive.", "Empty Atlas Trash",
-    async () => { await api("cleanup/purge", { all: true }); lastJobRunning = true; pollJob(); });
+    async () => { jobStarted(await api("cleanup/purge", { all: true })); });
   if ($("#rb-empty")) $("#rb-empty").onclick = () => confirmBox(`Empty the Windows Recycle Bin (${bytes(rb.bytes)})?`, "This is Windows' own Recycle Bin, for all drives.", "Empty Recycle Bin",
     async () => { const r = await api("cleanup/recycle", {}); toast(r.ok ? "Recycle Bin emptied" : "Windows didn't empty the Recycle Bin"); renderCleanup(); });
 }
@@ -438,7 +458,7 @@ function reviewRemoval() {
   confirmBox(`Move ${n(ids.length)} item${ids.length === 1 ? "" : "s"} (${bytes(size)}) to Atlas Trash?`,
     "They move into a hidden .atlas-trash folder on the same drive. Nothing is deleted until you empty the trash, and you can put them back from Trash. Anything that turns out not to be safe, like a duplicate whose other copy changed, is skipped.",
     "Move to Atlas Trash",
-    async () => { const r = await api("cleanup/remove", { ids, allow_only_copy: !!only }); if (r.ok) { toast(`Removing ${n(r.count)} items…`); lastJobRunning = true; pollJob(); } else toast("Already working on something"); }, extra, false);
+    async () => { const r = await api("cleanup/remove", { ids, allow_only_copy: !!only, duplicates: cleanSection === "dupes" }); jobStarted(r, `Removing ${n(r.count)} items…`); }, extra, false);
 }
 
 // ------------------------------------------------------------------ storage plan
@@ -501,7 +521,8 @@ async function renderSettings() {
   const lines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);
   const save = async (scan) => {
     const locations = $$("#locs tr").map((tr) => ({ id: tr.dataset.id || null, name: $(".f-name", tr).value.trim(), path: $(".f-path", tr).value.trim(), role: $(".f-role", tr).value, device: $(".f-device", tr).value.trim(), enabled: $(".f-on", tr).checked }));
-    await api("config", { locations, rules: { protect_categories: $$(".f-cat:checked").map((c) => c.value), include_folders: lines("#inc"), exclude_folders: lines("#exc"), skip_dirs: lines("#skip"), copies_required: Number($("#need").value) } });
+    const res = await api("config", { locations, rules: { protect_categories: $$(".f-cat:checked").map((c) => c.value), include_folders: lines("#inc"), exclude_folders: lines("#exc"), skip_dirs: lines("#skip"), copies_required: Number($("#need").value) } });
+    if (!res.ok) return toast(res.error);
     await refreshState();
     toast("Saved");
     if (scan) startScan(); else renderSettings();
